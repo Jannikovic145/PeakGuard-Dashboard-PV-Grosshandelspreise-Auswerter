@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>PeakGuard – Großhandelspreise vs. PV-Einspeisung</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/PapaParse/5.4.1/papaparse.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:#0d0f1a;color:#e8eaf0;font-family:system-ui,sans-serif;padding:20px;min-height:100vh}
+h1{font-size:17px;font-weight:700;color:#fff;margin-bottom:2px}
+.sub{font-size:11px;color:#555;margin-bottom:16px}
+.upload-row{display:flex;gap:12px;flex-wrap:wrap;margin-bottom:16px}
+.upload-box{background:#1a1d27;border:1px dashed #2a2d3a;border-radius:8px;padding:12px 16px;flex:1;min-width:220px}
+.upload-box label{font-size:11px;color:#888;display:block;margin-bottom:6px}
+.upload-box input[type=file]{font-size:11px;color:#aaa;width:100%}
+.controls{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px}
+select{background:#1e2230;color:#e8eaf0;border:1px solid #2a2d3a;border-radius:4px;padding:4px 8px;font-size:12px}
+.btn-group{display:flex;gap:4px}
+button{padding:4px 12px;font-size:12px;border-radius:4px;border:none;cursor:pointer;background:#1e2230;color:#aaa;transition:all .15s}
+button.active{background:#4a90e2;color:#fff}
+.chart-wrap{background:#13162100;border:1px solid #1e2230;border-radius:10px;padding:16px;margin-bottom:14px;position:relative}
+canvas{max-height:360px}
+.stats{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+.card{background:#1a1d27;border-radius:8px;padding:10px 14px;min-width:120px}
+.card .clabel{font-size:11px;color:#666;margin-bottom:2px}
+.card .cval{font-size:18px;font-weight:700}
+.card .csub{font-size:10px;color:#555;margin-top:2px}
+.note{font-size:10px;color:#3a3d4a;margin-top:4px}
+.status{font-size:12px;color:#f5a623;margin-bottom:10px;min-height:18px}
+</style>
+</head>
+<body>
+<h1>⚡ Großhandelspreise vs. PV-Einspeisung</h1>
+<div class="sub" id="subtitle">Deutschland · Day-Ahead EPEX vs. PVGIS-Modell</div>
+
+<div class="upload-row">
+  <div class="upload-box">
+    <label>📄 Großhandelspreise.csv (Spalte A = Datum, B = Preis €/MWh)</label>
+    <input type="file" id="priceFile" accept=".csv"/>
+  </div>
+  <div class="upload-box">
+    <label>☀️ pvgis_timeseries.csv (PVGIS-Export)</label>
+    <input type="file" id="pvFile" accept=".csv"/>
+  </div>
+</div>
+
+<div class="status" id="status">Bitte beide CSV-Dateien laden …</div>
+
+<div class="controls" id="controls" style="display:none">
+  <div style="display:flex;align-items:center;gap:6px">
+    <span style="font-size:12px;color:#666">Jahr:</span>
+    <select id="yearSel"></select>
+  </div>
+  <div class="btn-group">
+    <button id="btnH" onclick="setView('hourly')">Stündlich</button>
+    <button id="btnD" class="active" onclick="setView('daily')">Täglich</button>
+    <button id="btnM" onclick="setView('monthly')">Monatlich</button>
+  </div>
+</div>
+
+<div class="chart-wrap"><canvas id="myChart"></canvas></div>
+<div class="stats" id="stats"></div>
+<div class="note" id="note"></div>
+
+<script>
+let priceRows=[], pvRows=[], chart=null, currentView='daily';
+
+// ── Parsers ──────────────────────────────────────────────────────
+function tryDate(s){
+  if(!s)return null; s=String(s).trim();
+  let m;
+  m=s.match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})/);
+  if(m)return Date.UTC(+m[1],+m[2]-1,+m[3],+m[4],+m[5]);
+  m=s.match(/^(\d{2})\.(\d{2})\.(\d{4})\s*(\d{2}):(\d{2})/);
+  if(m)return Date.UTC(+m[3],+m[2]-1,+m[1],+m[4],+m[5]);
+  const d=Date.parse(s); return isNaN(d)?null:d;
+}
+function pvgisTs(s){
+  s=String(s).trim();
+  return Date.UTC(+s.slice(0,4),+s.slice(4,6)-1,+s.slice(6,8),+s.slice(9,11),+(s.slice(11,13)||0));
+}
+function parsePrice(csv){
+  const lines=csv.split('\n').filter(l=>l.trim()&&!l.trim().startsWith('#'));
+  const res=Papa.parse(lines.join('\n'),{header:true,dynamicTyping:false,skipEmptyLines:true,delimitersToGuess:[';',',','\t']});
+  const cols=Object.keys(res.data[0]||{});
+  const dateCol=cols[0], priceCol=cols[1];
+  return res.data.flatMap(r=>{
+    const ts=tryDate(r[dateCol]);
+    const price=parseFloat(String(r[priceCol]??'').replace(',','.'));
+    return (ts!==null&&!isNaN(price))?[{ts,price}]:[];
+  });
+}
+function parsePVGIS(csv){
+  const lines=csv.split('\n');
+  const start=lines.findIndex(l=>/^\d{8}/.test(l.trim()));
+  if(start<0)return[];
+  const header=lines[start-1]?.trim()||'time,P,H_sun,T2m,WS10m,Int';
+  const res=Papa.parse(header+'\n'+lines.slice(start).filter(l=>l.trim()).join('\n'),
+    {header:true,dynamicTyping:true,skipEmptyLines:true,delimitersToGuess:[',',';','\t']});
+  return res.data.filter(r=>r.time&&/^\d{8}/.test(String(r.time))).map(r=>({ts:pvgisTs(r.time),power:r.P??r.p??0}));
+}
+
+// ── Modelling ────────────────────────────────────────────────────
+function noise(ts){const x=((ts/3600000)%9973)/9973;return 0.97+x*0.06;}
+function extrapolatePV(pvR,years){
+  const pvYear=new Date(pvR[0].ts).getUTCFullYear();
+  const profile=new Map();
+  for(const r of pvR){const d=new Date(r.ts);const ys=Date.UTC(d.getUTCFullYear(),0,1);const hoy=Math.floor((r.ts-ys)/3600000);if(!profile.has(hoy))profile.set(hoy,r.power);}
+  const out=[];
+  for(const yr of years){
+    const ys=Date.UTC(yr,0,1),ye=Date.UTC(yr+1,0,1);
+    for(const[hoy,power]of profile){
+      const ts=ys+hoy*3600000; if(ts>=ye)continue;
+      out.push({ts,power:yr===pvYear?power:power*noise(ts),modeled:yr!==pvYear});
+    }
+  }
+  return out.sort((a,b)=>a.ts-b.ts);
+}
+
+// ── Aggregation ──────────────────────────────────────────────────
+function aggregate(hourly,mode){
+  if(mode==='hourly')return hourly;
+  const bk=new Map();
+  for(const r of hourly){
+    const d=new Date(r.ts);
+    const key=mode==='daily'?Date.UTC(d.getUTCFullYear(),d.getUTCMonth(),d.getUTCDate()):
+              mode==='monthly'?Date.UTC(d.getUTCFullYear(),d.getUTCMonth(),1):
+              Date.UTC(d.getUTCFullYear(),0,1);
+    if(!bk.has(key))bk.set(key,{sp:0,npr:0,ss:0,nss:0});
+    const b=bk.get(key);
+    b.sp+=r.power??0;b.npr++;
+    if(r.price!=null){b.ss+=r.price;b.nss++;}
+  }
+  return[...bk.entries()].sort((a,b)=>a[0]-b[0]).map(([ts,b])=>({ts,power:b.npr?b.sp/b.npr:null,price:b.nss?b.ss/b.nss:null}));
+}
+function fmtDate(ts,mode){
+  const d=new Date(ts);
+  const y=d.getUTCFullYear(),mo=String(d.getUTCMonth()+1).padStart(2,'0'),dd=String(d.getUTCDate()).padStart(2,'0'),hh=String(d.getUTCHours()).padStart(2,'0');
+  if(mode==='hourly')return`${y}-${mo}-${dd} ${hh}:00`;
+  if(mode==='daily')return`${y}-${mo}-${dd}`;
+  if(mode==='monthly')return`${y}-${mo}`;
+  return String(y);
+}
+
+// ── File Readers ─────────────────────────────────────────────────
+function readFile(f){return new Promise((res,rej)=>{const r=new FileReader();r.onload=e=>res(e.target.result);r.onerror=rej;r.readAsText(f,'UTF-8');});}
+
+document.getElementById('priceFile').addEventListener('change',async e=>{
+  const txt=await readFile(e.target.files[0]);
+  priceRows=parsePrice(txt);
+  document.getElementById('status').textContent=`✅ Preise geladen: ${priceRows.length} Datenpunkte`;
+  tryRender();
+});
+document.getElementById('pvFile').addEventListener('change',async e=>{
+  const txt=await readFile(e.target.files[0]);
+  pvRows=parsePVGIS(txt);
+  document.getElementById('status').textContent=`✅ PVGIS geladen: ${pvRows.length} Stunden`;
+  tryRender();
+});
+
+// ── Render ───────────────────────────────────────────────────────
+function tryRender(){
+  if(!priceRows.length||!pvRows.length)return;
+  const pvYear=new Date(pvRows[0].ts).getUTCFullYear();
+  const years=[...new Set(priceRows.map(r=>new Date(r.ts).getUTCFullYear()))].sort();
+  const modeled=years.filter(y=>y!==pvYear);
+  document.getElementById('subtitle').textContent=`Deutschland · Day-Ahead EPEX vs. PVGIS-Modell (Basis: ${pvYear}, modelliert: ${modeled.join(', ')||'–'})`;
+  document.getElementById('note').textContent=`✦ Modellierte Jahre basieren auf PVGIS-Profil (${pvYear}) mit ±3% deterministischer Variation.`;
+  // year select
+  const sel=document.getElementById('yearSel');
+  sel.innerHTML='<option value="all">Alle</option>'+years.map(y=>`<option value="${y}">${y}${y===pvYear?' (PVGIS)':' ✦'}</option>`).join('');
+  document.getElementById('controls').style.display='flex';
+  document.getElementById('status').textContent='';
+  renderChart();
+}
+
+function setView(v){
+  currentView=v;
+  ['H','D','M'].forEach(x=>document.getElementById('btn'+x).classList.remove('active'));
+  document.getElementById(v==='hourly'?'btnH':v==='daily'?'btnD':'btnM').classList.add('active');
+  renderChart();
+}
+
+document.getElementById('yearSel').addEventListener('change',renderChart);
+
+function renderChart(){
+  const pvYear=pvRows.length?new Date(pvRows[0].ts).getUTCFullYear():null;
+  const years=[...new Set(priceRows.map(r=>new Date(r.ts).getUTCFullYear()))].sort();
+  const extPV=extrapolatePV(pvRows,years);
+  const priceMap=new Map();
+  for(const r of priceRows)priceMap.set(Math.floor(r.ts/3600000)*3600000,r.price);
+  let allHourly=extPV.map(r=>({ts:r.ts,power:r.power,price:priceMap.get(Math.floor(r.ts/3600000)*3600000)??null,modeled:r.modeled}));
+  const yf=document.getElementById('yearSel').value;
+  if(yf!=='all')allHourly=allHourly.filter(r=>new Date(r.ts).getUTCFullYear()===+yf);
+  const agg=aggregate(allHourly,currentView);
+  const labels=agg.map(r=>fmtDate(r.ts,currentView));
+  const prices=agg.map(r=>r.price!=null?+r.price.toFixed(2):null);
+  const powers=agg.map(r=>r.power!=null?+r.power.toFixed(1):null);
+
+  // stats
+  const pr=prices.filter(v=>v!=null);
+  const po=powers.filter(v=>v!=null);
+  if(pr.length){
+    const avg=v=>(v.reduce((s,x)=>s+x,0)/v.length);
+    document.getElementById('stats').innerHTML=[
+      ['Ø Preis',`${avg(pr).toFixed(1)} €/MWh`,'#f5a623',''],
+      ['Max Preis',`${Math.max(...pr).toFixed(1)} €/MWh`,'#e67e22',''],
+      ['Min Preis',`${Math.min(...pr).toFixed(1)} €/MWh`,'#2ecc71',Math.min(...pr)<0?'Negativpreis!':''],
+      ['Negativpreise',`${pr.filter(v=>v<0).length}x`,'#e74c3c',`von ${pr.length} Werten`],
+      ['Ø Einspeisung',`${avg(po).toFixed(0)} W`,'#4ecdc4',''],
+      ['Peak Einspeisung',`${Math.max(...po).toFixed(0)} W`,'#4ecdc4',''],
+    ].map(([l,v,c,s])=>`<div class="card"><div class="clabel">${l}</div><div class="cval" style="color:${c}">${v}</div>${s?`<div class="csub">${s}</div>`:''}</div>`).join('');
+  }
+
+  if(chart)chart.destroy();
+  const ctx=document.getElementById('myChart').getContext('2d');
+  chart=new Chart(ctx,{
+    data:{labels,datasets:[
+      {type:'bar',label:'PV-Einspeisung (W)',data:powers,backgroundColor:'rgba(78,205,196,0.45)',yAxisID:'yP',order:2,barPercentage:0.9,categoryPercentage:1},
+      {type:'line',label:'Großhandelspreis (€/MWh)',data:prices,borderColor:'#f5a623',backgroundColor:'transparent',borderWidth:1.5,pointRadius:0,yAxisID:'yE',order:1,tension:0.2,spanGaps:true}
+    ]},
+    options:{
+      responsive:true,animation:false,
+      interaction:{mode:'index',intersect:false},
+      plugins:{
+        legend:{labels:{color:'#aaa',boxWidth:14,font:{size:11}}},
+        tooltip:{backgroundColor:'#1a1d27',titleColor:'#fff',bodyColor:'#ccc',borderColor:'#2a2d3a',borderWidth:1,
+          callbacks:{label:ctx=>ctx.datasetIndex===1?`${ctx.parsed.y?.toFixed(2)} €/MWh`:`${ctx.parsed.y?.toFixed(0)} W`}}
+      },
+      scales:{
+        x:{ticks:{color:'#555',font:{size:9},maxRotation:35,autoSkip:true,maxTicksLimit:28},grid:{color:'#1e2230'}},
+        yE:{position:'left',ticks:{color:'#f5a623',font:{size:10}},grid:{color:'#1e2230'},title:{display:true,text:'€/MWh',color:'#f5a623',font:{size:10}}},
+        yP:{position:'right',ticks:{color:'#4ecdc4',font:{size:10}},grid:{drawOnChartArea:false},title:{display:true,text:'Einspeisung W',color:'#4ecdc4',font:{size:10}}}
+      }
+    }
+  });
+}
+</script>
+</body>
+</html>
